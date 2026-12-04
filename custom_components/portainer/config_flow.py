@@ -34,12 +34,13 @@ from homeassistant.helpers.selector import (
 )
 
 from .const import (
-    CONF_ENDPOINTS,
     CONF_ENABLE_BUTTONS,
     CONF_ENABLE_CONTAINER_SENSORS,
     CONF_ENABLE_SWITCHES,
     CONF_ENABLE_UPDATES,
     CONF_ENABLE_VOLUMES,
+    CONF_ENDPOINTS,
+    DOCKER_ENDPOINT_TYPES,
     DOMAIN,
 )
 
@@ -140,12 +141,13 @@ class PortainerConfigFlow(ConfigFlow, domain=DOMAIN):
         try:
             endpoints = await client.get_endpoints()
             for ep in endpoints:
-                endpoint_options.append(
-                    SelectOptionDict(
-                        value=str(ep.id),
-                        label=f"{ep.name} (ID: {ep.id})",
+                if ep.type in DOCKER_ENDPOINT_TYPES:
+                    endpoint_options.append(
+                        SelectOptionDict(
+                            value=str(ep.id),
+                            label=f"{ep.name} (ID: {ep.id})",
+                        )
                     )
-                )
         except Exception as err:
             _LOGGER.warning("Could not fetch endpoints during setup: %s", err)
 
@@ -304,12 +306,13 @@ class PortainerOptionsFlowHandler(OptionsFlow):
             try:
                 endpoints = await coordinator.portainer.get_endpoints()
                 for ep in endpoints:
-                    endpoint_options.append(
-                        SelectOptionDict(
-                            value=str(ep.id),
-                            label=f"{ep.name} (ID: {ep.id})",
+                    if ep.type in DOCKER_ENDPOINT_TYPES:
+                        endpoint_options.append(
+                            SelectOptionDict(
+                                value=str(ep.id),
+                                label=f"{ep.name} (ID: {ep.id})",
+                            )
                         )
-                    )
             except Exception as err:
                 _LOGGER.warning(
                     "Could not fetch Portainer endpoints for options flow: %s", err
@@ -328,12 +331,13 @@ class PortainerOptionsFlowHandler(OptionsFlow):
                 )
                 endpoints = await client.get_endpoints()
                 for ep in endpoints:
-                    endpoint_options.append(
-                        SelectOptionDict(
-                            value=str(ep.id),
-                            label=f"{ep.name} (ID: {ep.id})",
+                    if ep.type in DOCKER_ENDPOINT_TYPES:
+                        endpoint_options.append(
+                            SelectOptionDict(
+                                value=str(ep.id),
+                                label=f"{ep.name} (ID: {ep.id})",
+                            )
                         )
-                    )
             except Exception as err:
                 _LOGGER.warning(
                     "Could not fetch Portainer endpoints via fallback client: %s", err

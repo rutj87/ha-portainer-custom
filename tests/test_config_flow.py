@@ -4,6 +4,7 @@ import pytest
 
 from homeassistant import config_entries
 from homeassistant.const import CONF_API_TOKEN, CONF_URL, CONF_VERIFY_SSL
+from pyportainer.models.portainer import Endpoint
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.portainer.const import (
@@ -107,3 +108,42 @@ async def test_options_flow_handler(hass, mock_portainer_client):
     assert result["type"] == "create_entry"
     assert entry.options[CONF_ENDPOINTS] == ["7"]
     assert entry.options[CONF_ENABLE_VOLUMES] is False
+
+
+@pytest.mark.asyncio
+async def test_non_docker_endpoints_filtered_from_options(hass, mock_portainer_client):
+    """Test that non-Docker endpoints (e.g. Kubernetes) are excluded from selection."""
+    docker_ep = Endpoint(
+        id=1,
+        name="Docker Host",
+        status=1,
+        type=1,
+        url="tcp://192.0.2.10:9001",
+    )
+    k8s_ep = Endpoint(
+        id=2,
+        name="Kubernetes Cluster",
+        status=1,
+        type=5,
+        url="https://192.0.2.20:6443",
+    )
+    mock_portainer_client.get_endpoints.return_value = [docker_ep, k8s_ep]
+
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": config_entries.SOURCE_USER}
+    )
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {
+            CONF_URL: "http://192.0.2.10:9001",
+            CONF_API_TOKEN: "valid-token-secret",
+            CONF_VERIFY_SSL: False,
+        },
+    )
+    assert result["type"] == "form"
+    assert result["step_id"] == "options"
+
+    schema_keys = {str(k): k for k in result["data_schema"].schema}
+    endpoints_selector = result["data_schema"].schema[schema_keys[CONF_ENDPOINTS]]
+    option_values = [opt["value"] for opt in endpoints_selector.config["options"]]
+    assert option_values == ["1"]

@@ -14,7 +14,7 @@
   ],
   "quality_scale": "platinum",
   "requirements": [
-    "pyportainer>=1.0.50"
+    "pyportainer>=1.0.53"
   ],
   "version": "1.0.11"
 }

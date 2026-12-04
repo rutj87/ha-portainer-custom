@@ -22,9 +22,11 @@ jobs:
 
       - name: Check Upstream Portainer Commits
         id: diff_check
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           CURRENT_SHA=$(tr -d '[:space:]' < .upstream_sha 2>/dev/null || echo "")
-          LATEST_SHA=$(curl -s "https://api.github.com/repos/home-assistant/core/commits?path=homeassistant/components/portainer&per_page=1" | jq -r '.[0].sha')
+          LATEST_SHA=$(curl -s -f -H "Authorization: Bearer ${GITHUB_TOKEN}" "https://api.github.com/repos/home-assistant/core/commits?path=homeassistant/components/portainer&per_page=1" | jq -r '.[0].sha')
           echo "Tracked upstream SHA: $CURRENT_SHA"
           echo "Latest upstream SHA:  $LATEST_SHA"
           if [ -n "$LATEST_SHA" ] && [ "$LATEST_SHA" != "null" ] && [ "$LATEST_SHA" != "$CURRENT_SHA" ]; then

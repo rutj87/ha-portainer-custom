@@ -24,6 +24,7 @@ from pyportainer import (
     PortainerEventListenerResult,
     PortainerTimeoutError,
 )
+from pyportainer.exceptions import PortainerNotFoundError
 from pyportainer.models.docker import (
     DockerContainer,
     DockerContainerStats,
@@ -61,6 +62,7 @@ from .const import (
     CONF_ENDPOINTS,
     CONTAINER_STATE_ACTIONS,
     DEFAULT_NAME,
+    DOCKER_ENDPOINT_TYPES,
     DOMAIN,
 )
 from .util import sanitize_container_name
@@ -267,7 +269,7 @@ class PortainerCoordinator(
             tuple[int, str], tuple[float, LocalImageInformation]
         ] = {}
         self._image_status_cache: dict[
-            tuple[int, str], tuple[float, PortainerImageUpdateStatus]
+            tuple[int, str], tuple[float, PortainerImageUpdateStatus | None]
         ] = {}
         self._event_listeners: dict[int, PortainerEventListener] = {}
         self._event_listeners_enabled = False
@@ -300,6 +302,15 @@ class PortainerCoordinator(
         selected_endpoints = self.config_entry.options.get(CONF_ENDPOINTS)
         enable_volumes = self.config_entry.options.get(CONF_ENABLE_VOLUMES, False)
         for endpoint in endpoints:
+            if endpoint.type not in DOCKER_ENDPOINT_TYPES:
+                _LOGGER.debug(
+                    "Skipping non-Docker endpoint: %s (ID: %d, type: %s)",
+                    endpoint.name,
+                    endpoint.id,
+                    endpoint.type,
+                )
+                continue
+
             if endpoint.status == EndpointStatus.DOWN:
                 _LOGGER.debug(
                     "Skipping offline endpoint: %s (ID: %d)",
@@ -688,7 +699,12 @@ class PortainerCoordinator(
                 )
                 return local_image
 
-        local_image = await self.portainer.get_image(endpoint_id, image)
+        try:
+            local_image = await self.portainer.get_image(endpoint_id, image)
+        except PortainerNotFoundError:
+            # A container can outlive its image; not cached, so the next poll retries
+            _LOGGER.debug("Image %s not found on endpoint %d", image, endpoint_id)
+            return LocalImageInformation(id=image)
         self._image_cache[(endpoint_id, image)] = (
             time.monotonic(),
             local_image,
@@ -731,7 +747,8 @@ class PortainerCoordinator(
                 endpoint_id,
                 err,
             )
-            return None
+            # Cache the failure too, so it is retried with the watcher, not every poll
+            image_status = None
 
         self._image_status_cache[cache_key] = (time.time(), image_status)
         return image_status
