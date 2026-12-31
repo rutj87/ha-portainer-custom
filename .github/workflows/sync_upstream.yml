@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   sync:
-    name: Check & Sync Upstream HA Core Changes
+    name: Check & 3-Way Merge Upstream HA Core Changes
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Repository
@@ -20,45 +20,191 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Check Upstream Portainer Commits
-        id: diff_check
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: 3-Way Merge Upstream Portainer Changes
+        id: sync
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          CURRENT_SHA=$(tr -d '[:space:]' < .upstream_sha 2>/dev/null || echo "")
-          LATEST_SHA=$(curl -s -f -H "Authorization: Bearer ${GITHUB_TOKEN}" "https://api.github.com/repos/home-assistant/core/commits?path=homeassistant/components/portainer&per_page=1" | jq -r '.[0].sha')
-          echo "Tracked upstream SHA: $CURRENT_SHA"
-          echo "Latest upstream SHA:  $LATEST_SHA"
-          if [ -n "$LATEST_SHA" ] && [ "$LATEST_SHA" != "null" ] && [ "$LATEST_SHA" != "$CURRENT_SHA" ]; then
-            echo "has_changes=true" >> "$GITHUB_OUTPUT"
-            echo "$LATEST_SHA" > .upstream_sha
-            # Sync non-forked upstream files automatically
-            for file in diagnostics.py system_health.py quality_scale.yaml icons.json services.yaml; do
-              curl -s -f -o "custom_components/portainer/$file" \
-                "https://raw.githubusercontent.com/home-assistant/core/dev/homeassistant/components/portainer/$file" || true
-            done
-          else
-            echo "has_changes=false" >> "$GITHUB_OUTPUT"
-          fi
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import tempfile
+          import urllib.error
+          import urllib.request
+          from pathlib import Path
+
+          token = os.environ["GITHUB_TOKEN"]
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+              "User-Agent": "ha-portainer-custom-upstream-sync",
+          }
+
+          def gh_json(url: str):
+              req = urllib.request.Request(url, headers=headers)
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  return json.loads(resp.read().decode())
+
+          def raw_file(sha: str, rel_path: str) -> bytes | None:
+              url = f"https://raw.githubusercontent.com/home-assistant/core/{sha}/homeassistant/components/portainer/{rel_path}"
+              req = urllib.request.Request(url, headers={"User-Agent": "ha-portainer-custom-upstream-sync"})
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      return resp.read()
+              except urllib.error.HTTPError as err:
+                  if err.code == 404:
+                      return None
+                  raise
+
+          sha_path = Path(".upstream_sha")
+          current_sha = sha_path.read_text().strip() if sha_path.exists() else ""
+          commits = gh_json(
+              "https://api.github.com/repos/home-assistant/core/commits"
+              "?path=homeassistant/components/portainer&per_page=30"
+          )
+          latest_sha = commits[0]["sha"]
+          print(f"Tracked upstream SHA: {current_sha}")
+          print(f"Latest upstream SHA:  {latest_sha}")
+
+          gh_out = Path(os.environ["GITHUB_OUTPUT"])
+          if not latest_sha or latest_sha == current_sha:
+              gh_out.write_text("has_changes=false\n")
+              raise SystemExit(0)
+
+          new_commits = []
+          for c in commits:
+              if c["sha"] == current_sha:
+                  break
+              new_commits.append(c)
+          new_commits.reverse()
+
+          changed_files: set[str] = set()
+          commit_lines: list[str] = []
+          for c in new_commits:
+              sha = c["sha"]
+              title = c["commit"]["message"].splitlines()[0]
+              commit_lines.append(f"- `{sha[:7]}` {title}")
+              detail = gh_json(f"https://api.github.com/repos/home-assistant/core/commits/{sha}")
+              for f in detail.get("files", []):
+                  fn = f["filename"]
+                  if fn.startswith("homeassistant/components/portainer/"):
+                      changed_files.add(fn.removeprefix("homeassistant/components/portainer/"))
+
+          conflicts: list[str] = []
+          merged_files: list[str] = []
+          local_root = Path("custom_components/portainer")
+
+          with tempfile.TemporaryDirectory() as tmpdir:
+              tmp = Path(tmpdir)
+              for rel in sorted(changed_files):
+                  local_file = local_root / rel
+                  theirs_bytes = raw_file(latest_sha, rel)
+                  base_bytes = raw_file(current_sha, rel) if current_sha else None
+
+                  if rel == "manifest.json" and theirs_bytes:
+                      # Preserve custom metadata & version; update pyportainer lower bound only.
+                      upstream_m = json.loads(theirs_bytes)
+                      local_m = json.loads(local_file.read_text())
+                      for req_spec in upstream_m.get("requirements", []):
+                          if match := re.match(r"^pyportainer==(.+)$", req_spec):
+                              local_m["requirements"] = [f"pyportainer>={match.group(1)}"]
+                      order = ["domain", "name"] + sorted(
+                          k for k in local_m if k not in ("domain", "name")
+                      )
+                      local_file.write_text(
+                          json.dumps({k: local_m[k] for k in order}, indent=2) + "\n"
+                      )
+                      merged_files.append(rel)
+                      continue
+
+                  if theirs_bytes is None:
+                      continue
+                  if not local_file.exists():
+                      local_file.parent.mkdir(parents=True, exist_ok=True)
+                      local_file.write_bytes(theirs_bytes)
+                      merged_files.append(rel)
+                      continue
+
+                  base_p = tmp / (rel.replace("/", "_") + ".base")
+                  theirs_p = tmp / (rel.replace("/", "_") + ".theirs")
+                  base_p.write_bytes(base_bytes or b"")
+                  theirs_p.write_bytes(theirs_bytes)
+
+                  proc = subprocess.run(
+                      ["git", "merge-file", "-L", "custom", "-L", "upstream-base", "-L", "upstream-dev", str(local_file), str(base_p), str(theirs_p)],
+                      capture_output=True,
+                      text=True,
+                  )
+                  if proc.returncode == 0:
+                      merged_files.append(rel)
+                  else:
+                      conflicts.append(rel)
+
+          if not conflicts:
+              sha_path.write_text(f"{latest_sha}\n")
+
+          summary = [
+              "New upstream commits were detected in `homeassistant/components/portainer` (`home-assistant/core:dev`).",
+              "",
+              "### Upstream Commits",
+              *commit_lines,
+              "",
+              "### 3-Way Merge Result",
+              f"- **Merged cleanly:** {', '.join(f'`{f}`' for f in merged_files) or 'None'}",
+              f"- **Conflicts requiring manual resolution:** {', '.join(f'`{f}`' for f in conflicts) or 'None'}",
+          ]
+          if conflicts:
+              summary.append(
+                  "\n> **Note:** `.upstream_sha` was NOT advanced because one or more files had merge conflicts. Resolve the conflict markers and update `.upstream_sha` before merging."
+              )
+          Path("/tmp/upstream_sync_body.md").write_text("\n".join(summary) + "\n")
+          with gh_out.open("a") as out:
+              out.write("has_changes=true\n")
+              out.write(f"has_conflicts={'true' if conflicts else 'false'}\n")
+              out.write(f"latest_sha={latest_sha[:7]}\n")
+          PY
+
+      - name: Verify Merged Code (Ruff, Compile, Pytest)
+        id: verify
+        if: steps.sync.outputs.has_changes == 'true' && steps.sync.outputs.has_conflicts == 'false'
+        continue-on-error: true
+        run: |
+          python -m pip install --upgrade pip ruff uv
+          uv pip install --system pyportainer pytest-homeassistant-custom-component
+          ruff check custom_components/portainer/ tests/
+          python -m py_compile custom_components/portainer/*.py tests/*.py
+          python -m pytest -v tests/
+
+      - name: Append Verification Status to PR Body
+        if: steps.sync.outputs.has_changes == 'true'
+        run: |
+          {
+            echo ""
+            echo "### Automated Verification (inside sync workflow)"
+            if [ "${{ steps.sync.outputs.has_conflicts }}" = "true" ]; then
+              echo "- **Status:** Skipped due to 3-way merge conflicts."
+            elif [ "${{ steps.verify.outcome }}" = "success" ]; then
+              echo "- **Status:** Ruff, `py_compile`, and Pytest **PASSED**."
+            else
+              echo "- **Status:** Verification **FAILED** — inspect the Upstream Sync workflow logs before merging."
+            fi
+          } >> /tmp/upstream_sync_body.md
 
       - name: Create Upstream Pull Request
-        if: steps.diff_check.outputs.has_changes == 'true'
+        if: steps.sync.outputs.has_changes == 'true'
         uses: peter-evans/create-pull-request@v6
         with:
-          commit-message: "chore(upstream): sync latest changes from home-assistant/core"
-          title: "chore(upstream): upstream Home Assistant updates detected"
-          body: |
-            New changes were detected in the upstream `homeassistant/components/portainer` integration from `home-assistant/core:dev`.
-
-            ### Automated Verification Pipeline
-            This PR automatically runs the CI test suite:
-            - **Hassfest**: Manifest, services, and translation schema validation
-            - **HACS Action**: Integration structure & compatibility
-            - **Ruff & PyCompile**: Static analysis and Python syntax checks
-            - **Pytest**: Integration tests verifying custom options flow, endpoint filtering, and unique ID stability
-
-            **Review the CI status checks below before merging:**
-            - **Passed**: Upstream updates are verified safe and compatible with custom filters.
-            - **Failed**: Upstream updates introduced breaking changes. Inspect logs before merging.
+          token: ${{ secrets.SYNC_PR_TOKEN || secrets.GITHUB_TOKEN }}
+          commit-message: "feat: sync upstream HA Core Portainer updates (${{ steps.sync.outputs.latest_sha }})"
+          title: "feat: sync upstream HA Core Portainer updates (${{ steps.sync.outputs.latest_sha }})"
+          body-path: /tmp/upstream_sync_body.md
           branch: "upstream-sync"
+          draft: ${{ steps.sync.outputs.has_conflicts == 'true' || steps.verify.outcome != 'success' }}
           delete-branch: true
